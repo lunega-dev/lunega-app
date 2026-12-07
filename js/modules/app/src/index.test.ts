@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import fs from 'node:fs';
 import { createServer, type Server } from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -443,5 +444,92 @@ describe('analytics', () => {
     const get = await serve(site(false));
     expect(await (await get('/')).text()).toBe('<html><head></head><body>home</body></html>');
     expect((await get('/__a/script.js')).status).toBe(404);
+  });
+});
+
+describe('websockets', () => {
+  // A tiny server side of RFC 6455, enough to open and send one text frame:
+  // the test app has no node_modules, so no `ws`.
+  const wsHandler = `
+    import { createHash } from 'node:crypto';
+    export default {
+      fetch() { return new Response('http'); },
+      upgrade(req, socket, head, env) {
+        const url = new URL(req.url, 'http://x');
+        if (url.pathname === '/decline') return false;
+        if (url.pathname === '/boom') throw new Error('boom');
+        const accept = createHash('sha1')
+          .update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+          .digest('base64');
+        socket.write('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\n'
+          + 'Sec-WebSocket-Accept: ' + accept + '\\r\\n\\r\\n');
+        const text = Buffer.from(url.pathname + ' ' + env.LUNEGA_TEST_WS);
+        socket.write(Buffer.concat([Buffer.from([0x81, text.length]), text]));
+      },
+    };`;
+
+  async function wsServer(handler = wsHandler) {
+    process.env.LUNEGA_TEST_WS = 'from-env';
+    const server = await start({ root: app({ 'package.json': pkg({ handler: 'server.js' }), 'server.js': handler }), port: 0 });
+    servers.push(server);
+    return portOf(server);
+  }
+
+  const firstMessage = (port: number, p: string) =>
+    new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}${p}`);
+      ws.onmessage = (e) => {
+        resolve(String(e.data));
+        ws.close();
+      };
+      ws.onerror = () => reject(new Error('websocket failed'));
+    });
+
+  // The status line the server answers an upgrade request with.
+  const upgradeStatus = (port: number, p: string) =>
+    new Promise<string>((resolve, reject) => {
+      const socket = net.connect(port, '127.0.0.1', () =>
+        socket.write(
+          `GET ${p} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n` +
+            'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n',
+        ),
+      );
+      socket.once('data', (d) => {
+        resolve(d.toString().split('\r\n')[0] ?? '');
+        socket.destroy();
+      });
+      socket.once('error', reject);
+    });
+
+  test('upgrade() gets the socket and env', async () => {
+    const port = await wsServer();
+    expect(await firstMessage(port, '/stream?x=1')).toBe('/stream from-env');
+  });
+
+  test('fetch still answers plain requests', async () => {
+    const port = await wsServer();
+    expect(await (await fetch(`http://127.0.0.1:${port}/stream`)).text()).toBe('http');
+  });
+
+  test('returning false, or no upgrade(), is a 404; a throw is a 500', async () => {
+    const port = await wsServer();
+    expect(await upgradeStatus(port, '/decline')).toBe('HTTP/1.1 404 Not Found');
+    expect(await upgradeStatus(port, '/boom')).toBe('HTTP/1.1 500 Internal Server Error');
+    const plain = await wsServer(`export default { fetch() { return new Response('http'); } };`);
+    expect(await upgradeStatus(plain, '/stream')).toBe('HTTP/1.1 404 Not Found');
+  });
+
+  test('reserved paths never reach upgrade()', async () => {
+    const port = await wsServer();
+    expect(await upgradeStatus(port, '/__health')).toBe('HTTP/1.1 404 Not Found');
+    expect(await upgradeStatus(port, '/__a/api/send')).toBe('HTTP/1.1 404 Not Found');
+  });
+
+  test('upgrade must be a function', async () => {
+    const root = app({
+      'package.json': pkg({ handler: 'server.js' }),
+      'server.js': `export default { fetch() {}, upgrade: 42 };`,
+    });
+    await expect(start({ root, port: 0 })).rejects.toThrow('server.js: upgrade must be a function');
   });
 });

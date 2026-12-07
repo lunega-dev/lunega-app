@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFil
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
+import type { Duplex } from 'node:stream';
 import { root as appRoot, temp } from '@lunega/paths';
 import sirv from 'sirv';
 import { openBindings } from './bindings.js';
@@ -11,7 +12,7 @@ import { importOptional } from './optional.js';
 import { checkSecrets } from './secrets.js';
 
 export type { Config } from './config.js';
-export type { Env, ExecutionContext, FetchHandler } from './handler.js';
+export type { Env, ExecutionContext, FetchHandler, UpgradeHandler } from './handler.js';
 
 // The part of @lunega/analytics this uses; it's optional, so no dependency.
 interface AnalyticsModule {
@@ -88,6 +89,7 @@ async function serve(root: string, port: number, config: Config, env: Record<str
     }
   };
 
+  const listener = handler?.listener;
   const callHandler = (h: Listener, req: Parameters<Listener>[0], res: ServerResponse) => {
     Promise.resolve(h(req, res)).catch((e: unknown) => {
       console.error(e);
@@ -103,9 +105,32 @@ async function serve(root: string, port: number, config: Config, env: Record<str
     }
     if (analytics?.handle(req, res)) return;
     // Files first, then the handler, then the 404 page.
-    const next = () => (handler ? callHandler(handler, req, res) : notFound(res));
+    const next = () => (listener ? callHandler(listener, req, res) : notFound(res));
     if (files) files(req, res, next);
     else next();
+  });
+
+  // Websockets: to the handler's upgrade(), never on the reserved paths.
+  server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    // A client that goes away mid-handshake must not take the app down.
+    socket.on('error', () => socket.destroy());
+    const path = (req.url ?? '/').split('?')[0] ?? '/';
+    const upgrade = handler?.upgrade;
+    if (!upgrade || path === '/__health' || path.startsWith('/__a/')) {
+      refuse(socket, 404);
+      return;
+    }
+    Promise.resolve()
+      .then(() => upgrade(req, socket, head))
+      .then(
+        (taken) => {
+          if (taken === false) refuse(socket, 404);
+        },
+        (e: unknown) => {
+          console.error(e);
+          refuse(socket, 500);
+        },
+      );
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -113,6 +138,15 @@ async function serve(root: string, port: number, config: Config, env: Record<str
     server.listen(port, () => resolve());
   });
   return server;
+}
+
+const STATUS: Record<number, string> = { 404: 'Not Found', 500: 'Internal Server Error' };
+
+// Answers an upgrade request the handler didn't take, unless it has already
+// written to the socket or closed it.
+function refuse(socket: Duplex, status: 404 | 500): void {
+  if (socket.destroyed || !socket.writable) return;
+  socket.end(`HTTP/1.1 ${status} ${STATUS[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
 }
 
 type Middleware = (req: IncomingMessage, res: ServerResponse, next: () => void) => void;
