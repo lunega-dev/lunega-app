@@ -205,4 +205,6 @@ test('two processes can write to the same file', async () => {
   expect(await count('child-%')).toBe(202);
   expect(await count('parent-%')).toBe(written);
   expect(written).toBeGreaterThan(0);
-});
+  // Starting a second node on the TypeScript source alone can take over
+  // vitest's default 5 s on a CI runner.
+}, 30_000);
